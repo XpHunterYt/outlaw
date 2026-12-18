@@ -790,10 +790,12 @@ body.touch #actionPrompt {
 <div class="panel" id="mpPanel">
   <h2>Multiplayer</h2>
   <div class="up" style="flex-direction:column;align-items:stretch;gap:8px">
-    <div><b>Room / Server Address</b><br><small style="opacity:.78">Live networking requires an external game server; use Empty Streets mode below for clean solo multiplayer-ready play.</small></div>
-    <input type="text" id="mpRoomInput" placeholder="e.g. san-ventura-1" style="background:#151c26;color:#fff;border:1px solid rgba(255,255,255,0.22);border-radius:8px;padding:8px 10px;font-size:14px">
+    <div><b>Peer-to-Peer Room (No Server Needed)</b><br><small style="opacity:.78">One player clicks <b>Host Room</b>, friends enter the same code and click <b>Join Room</b>. Connects directly browser-to-browser via WebRTC.</small></div>
+    <input type="text" id="mpRoomInput" placeholder="Room code (e.g. san-ventura-1)" style="background:#151c26;color:#fff;border:1px solid rgba(255,255,255,0.22);border-radius:8px;padding:8px 10px;font-size:14px">
     <div class="row" style="justify-content:flex-start">
-      <button id="mpJoinBtn">Enter Session</button>
+      <button id="mpHostBtn">Host Room</button>
+      <button id="mpJoinBtn">Join Room</button>
+      <button class="secBtn" id="mpDisconnectBtn">Disconnect</button>
       <button class="secBtn" id="mpB"></button>
     </div>
   </div>
@@ -870,6 +872,7 @@ body.touch #actionPrompt {
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js"></script>
 <script>
 (() => {
   'use strict';
@@ -977,7 +980,7 @@ body.touch #actionPrompt {
     timeMode: 0,
     showTouch: matchMedia('(pointer:coarse)').matches,
     shadows: !matchMedia('(pointer:coarse)').matches,
-    dayT: 0.08, mp: false, ctl: 'classic', job: null, jobDone: 0, houses: [],
+    dayT: 0.08, mp: false, mpUrl: '', mpRoom: 'san-ventura-1', ctl: 'classic', job: null, jobDone: 0, houses: [],
     story: { active: false, chapter: 0, choice: null, twist: true, completed: false }
   };
   try {
@@ -2562,15 +2565,210 @@ body.touch #actionPrompt {
 
   $('spMenuBtn').onclick = () => { startAudio(); $('start').style.display = 'none'; $('spPanel').style.display = 'flex'; };
   $('mpMenuBtn').onclick = () => { startAudio(); syncMp(); $('start').style.display = 'none'; $('mpPanel').style.display = 'flex'; };
-  $('mpJoinBtn').onclick = () => {
+  // ---- Zero-Server PeerJS (WebRTC) Multiplayer Client ----
+  let mpPeer = null;
+  let mpIsHost = false;
+  let mpHostConn = null;
+  const mpClientConns = new Map(); // peerId -> DataConnection (used by host to relay to all)
+  let mpSendTimer = null;
+  let mpPeerCount = 1;
+  const mpPeers = new Map(); // peerId -> { charMesh, carMesh, carType, tx, ty, tz, ta, inCar, lastSeen }
+
+  function sanitizeRoom(raw) {
+    return String(raw || 'san-ventura-1').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 32) || 'san-ventura-1';
+  }
+  function myStatePayload(id) {
+    return {
+      type: 'peer',
+      id,
+      x: player.x, y: player.y, z: player.z,
+      a: player.inCar ? player.inCar.a : player.a,
+      inCar: !!player.inCar,
+      carType: player.inCar ? player.inCar.typeKey : 'sedan',
+      carColor: player.inCar ? player.inCar.mesh.userData.bodyMat.color.getHex() : S.color
+    };
+  }
+  function removeMpPeer(id) {
+    const p = mpPeers.get(id);
+    if (p) {
+      if (p.charMesh) scene.remove(p.charMesh);
+      if (p.carMesh) scene.remove(p.carMesh);
+      mpPeers.delete(id);
+    }
+  }
+  function clearMpPeers() {
+    for (const id of [...mpPeers.keys()]) removeMpPeer(id);
+  }
+  function updatePeerMesh(msg) {
+    if (!msg || !msg.id || (mpPeer && msg.id === mpPeer.id)) return;
+    let p = mpPeers.get(msg.id);
+    if (!p) {
+      const charMesh = buildCharacterMesh(0xff5e9c, 0x1e293b, 0xe0b08a, false);
+      const carMesh = buildVehicleMesh(msg.carType || 'sedan', msg.carColor || 0xffd23f);
+      p = { charMesh, carMesh, carType: msg.carType || 'sedan', tx: msg.x || 0, ty: msg.y || CURB_H, tz: msg.z || 0, ta: msg.a || 0, inCar: !!msg.inCar, lastSeen: performance.now() };
+      mpPeers.set(msg.id, p);
+    }
+    if (p.carType !== (msg.carType || 'sedan')) {
+      scene.remove(p.carMesh);
+      p.carType = msg.carType || 'sedan';
+      p.carMesh = buildVehicleMesh(p.carType, msg.carColor || 0xffd23f);
+    }
+    p.carMesh.userData.bodyMat.color.setHex(msg.carColor || 0xffd23f);
+    p.tx = Number(msg.x) || 0; p.ty = Number(msg.y) || CURB_H; p.tz = Number(msg.z) || 0; p.ta = Number(msg.a) || 0;
+    p.inCar = !!msg.inCar;
+    p.lastSeen = performance.now();
+  }
+  function hostBroadcast(msg, excludeId = null) {
+    for (const [cid, conn] of mpClientConns) {
+      if (cid !== excludeId && conn && conn.open) conn.send(msg);
+    }
+  }
+  function disconnectMp() {
+    if (mpSendTimer) { clearInterval(mpSendTimer); mpSendTimer = null; }
+    for (const [, conn] of mpClientConns) { try { conn.close(); } catch (e) {} }
+    mpClientConns.clear();
+    if (mpHostConn) { try { mpHostConn.close(); } catch (e) {} mpHostConn = null; }
+    if (mpPeer) { try { mpPeer.destroy(); } catch (e) {} mpPeer = null; }
+    mpIsHost = false;
+    clearMpPeers();
+    mpPeerCount = 1;
+    setT('mpStatus', 'Disconnected');
+  }
+  function startStateLoop() {
+    if (mpSendTimer) clearInterval(mpSendTimer);
+    mpSendTimer = setInterval(() => {
+      if (!mpPeer || mpPeer.destroyed) return;
+      const msg = myStatePayload(mpPeer.id);
+      if (mpIsHost) hostBroadcast(msg);
+      else if (mpHostConn && mpHostConn.open) mpHostConn.send(msg);
+    }, 80);
+  }
+  function startPeerHost(roomRaw) {
+    if (typeof Peer === 'undefined') { setT('mpStatus', 'PeerJS failed to load — check internet'); toast('PeerJS unavailable', '#ff6b5a'); return; }
+    disconnectMp();
+    const room = sanitizeRoom(roomRaw);
+    const hostId = 'outlaw-city-' + room;
+    mpIsHost = true;
+    setT('mpStatus', 'Creating room "' + room + '"...');
+    mpPeer = new Peer(hostId);
+    mpPeer.on('open', () => {
+      mpPeerCount = 1;
+      setT('mpStatus', `Hosting "${room}" · 1 player online`);
+      toast(`Hosting room "${room}"! Share that code with friends.`, '#4be37d');
+      startStateLoop();
+    });
+    mpPeer.on('connection', (conn) => {
+      mpClientConns.set(conn.peer, conn);
+      conn.on('open', () => {
+        mpPeerCount = 1 + mpClientConns.size;
+        hostBroadcast({ type: 'count', count: mpPeerCount });
+        setT('mpStatus', `Hosting "${room}" · ${mpPeerCount} players online`);
+        toast('A friend joined the room!', '#4be37d');
+      });
+      conn.on('data', (msg) => {
+        if (msg && msg.type === 'peer') {
+          updatePeerMesh(msg);
+          hostBroadcast(msg, conn.peer);
+        }
+      });
+      conn.on('close', () => {
+        mpClientConns.delete(conn.peer);
+        removeMpPeer(conn.peer);
+        mpPeerCount = 1 + mpClientConns.size;
+        hostBroadcast({ type: 'leave', id: conn.peer });
+        hostBroadcast({ type: 'count', count: mpPeerCount });
+        setT('mpStatus', `Hosting "${room}" · ${mpPeerCount} player${mpPeerCount === 1 ? '' : 's'} online`);
+      });
+    });
+    mpPeer.on('error', (err) => {
+      if (err && err.type === 'unavailable-id') {
+        setT('mpStatus', 'Room code already hosted — click Join Room!');
+        toast('Room already exists — try Join Room', '#ffd23f');
+      } else {
+        setT('mpStatus', 'Peer error: ' + (err && err.type || 'unknown'));
+      }
+    });
+  }
+  function startPeerJoin(roomRaw) {
+    if (typeof Peer === 'undefined') { setT('mpStatus', 'PeerJS failed to load — check internet'); toast('PeerJS unavailable', '#ff6b5a'); return; }
+    disconnectMp();
+    const room = sanitizeRoom(roomRaw);
+    const hostId = 'outlaw-city-' + room;
+    mpIsHost = false;
+    setT('mpStatus', 'Joining room "' + room + '"...');
+    mpPeer = new Peer();
+    mpPeer.on('open', () => {
+      const conn = mpPeer.connect(hostId, { reliable: false });
+      mpHostConn = conn;
+      conn.on('open', () => {
+        setT('mpStatus', `Joined "${room}" · syncing...`);
+        toast(`Joined room "${room}"!`, '#4be37d');
+        startStateLoop();
+      });
+      conn.on('data', (msg) => {
+        if (!msg) return;
+        if (msg.type === 'peer') updatePeerMesh(msg);
+        else if (msg.type === 'leave') removeMpPeer(msg.id);
+        else if (msg.type === 'count') {
+          mpPeerCount = msg.count || 1;
+          setT('mpStatus', `Connected to "${room}" · ${mpPeerCount} players online`);
+        }
+      });
+      conn.on('close', () => {
+        clearMpPeers();
+        setT('mpStatus', 'Host closed the room');
+        toast('Host disconnected', '#ff6b5a');
+      });
+    });
+    mpPeer.on('error', (err) => {
+      setT('mpStatus', 'Could not find room "' + room + '" (ask host to click Host Room first)');
+      toast('Room not found: ' + room, '#ff6b5a');
+    });
+  }
+  function stepMpPeers(dt) {
+    const now = performance.now();
+    for (const [id, p] of mpPeers) {
+      if (now - p.lastSeen > 12000) {
+        removeMpPeer(id);
+        continue;
+      }
+      const k = Math.min(1, 12 * dt);
+      p.charMesh.visible = !p.inCar;
+      p.carMesh.visible = p.inCar;
+      if (p.inCar) {
+        p.carMesh.position.x = lerp(p.carMesh.position.x, p.tx, k);
+        p.carMesh.position.z = lerp(p.carMesh.position.z, p.tz, k);
+        p.carMesh.rotation.y = -p.ta;
+      } else {
+        p.charMesh.position.x = lerp(p.charMesh.position.x, p.tx, k);
+        p.charMesh.position.y = lerp(p.charMesh.position.y, p.ty || CURB_H, k);
+        p.charMesh.position.z = lerp(p.charMesh.position.z, p.tz, k);
+        p.charMesh.rotation.y = p.ta;
+      }
+    }
+  }
+
+  $('mpRoomInput').value = S.mpRoom || 'san-ventura-1';
+  $('mpDisconnectBtn').onclick = () => { disconnectMp(); toast('Disconnected from room', '#fff'); };
+  $('mpHostBtn').onclick = () => {
     startAudio();
-    const room = ($('mpRoomInput').value || 'local-room').trim();
-    S.mp = true; clearWanted(); save(); syncMp();
+    const room = sanitizeRoom($('mpRoomInput').value);
+    S.mp = true; S.mpRoom = room; clearWanted(); save(); syncMp();
     $('mpPanel').style.display = 'none';
     $('start').style.display = 'none';
     running = true; started = true;
     lastTime = performance.now();
-    toast('Entered solo session: ' + room + ' (no external server)', '#7ac8ff');
+    startPeerHost(room);
+  };
+  $('mpJoinBtn').onclick = () => {
+    startAudio();
+    const room = sanitizeRoom($('mpRoomInput').value);
+    S.mp = true; S.mpRoom = room; clearWanted(); save(); syncMp();
+    $('mpPanel').style.display = 'none';
+    $('start').style.display = 'none';
+    running = true; started = true;
+    lastTime = performance.now();
+    startPeerJoin(room);
   };
   $('go').onclick = () => {
     startAudio();
@@ -3456,7 +3654,7 @@ body.touch #actionPrompt {
     // Stream world around player
     ground.position.set(Math.floor(player.x / 200) * 200, 0, Math.floor(player.z / 200) * 200);
     updateCells(player.x, player.z);
-    tickDay(dt); houseTick(dt); stepStoryDarts(dt); syncStoryUI();
+    tickDay(dt); houseTick(dt); stepStoryDarts(dt); stepMpPeers(dt); syncStoryUI();
     cullT -= dt;
     if (cullT <= 0) {
       cullT = 0.3;
